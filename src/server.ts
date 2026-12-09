@@ -4,7 +4,7 @@ import * as fs from "fs";
 import chalk from "chalk";
 import { CONFIG, openBrowser } from "./config";
 import { extractTar } from "./tar";
-import { ensureDirectoryExists, savePhotoWithMetadata } from "./metadata";
+import { ensureDirectoryExists, savePhotoWithMetadata, isSafePathSegment } from "./metadata";
 import { apiRouter } from "./routes/api";
 import { webuiRouter } from "./routes/webui";
 
@@ -70,14 +70,16 @@ app.post("/upload", (req: express.Request, res: express.Response) => {
 
   let payloadBuffer = body;
   let originalFileName = `upload_${Date.now()}.tar`;
+  let hasUploadedFileName = false;
 
-  const contentType = req.headers["content-type"] || "";
+  const contentType = String(req.headers["content-type"] || "").toLowerCase();
   if (contentType.includes("multipart/form-data")) {
     const bodyHeaderStr = body.subarray(0, Math.min(body.length, 2048)).toString("ascii");
     const filenameMatch =
       bodyHeaderStr.match(/filename="([^"]+)"/i) || bodyHeaderStr.match(/name="([^"]+)"/i);
     if (filenameMatch && filenameMatch[1]) {
       originalFileName = path.basename(filenameMatch[1]);
+      hasUploadedFileName = true;
     }
 
     const headerEnd = body.indexOf(Buffer.from("\r\n\r\n"));
@@ -91,15 +93,17 @@ app.post("/upload", (req: express.Request, res: express.Response) => {
     }
   }
 
-  const parts = originalFileName.split("_");
-  const refId = parts[0] || "UNKNOWN";
+  const queryRef = (req.query.refid || req.query.ref_id) as string | undefined;
+  const rawRefId = queryRef?.trim() || (hasUploadedFileName ? originalFileName.split("_")[0] : "");
+  const refId = isSafePathSegment(rawRefId) ? rawRefId.trim() : "UNKNOWN";
   const queryGame = (req.query.game || req.query.model) as string | undefined;
-  const gameModel = queryGame ? decodeURIComponent(queryGame).trim() : undefined;
+  const gameModel = typeof queryGame === "string" && queryGame.trim() ? queryGame.trim() : undefined;
 
   const extractedFiles = extractTar(payloadBuffer);
   if (extractedFiles.length > 0) {
     logInfo(`Unpacked ${extractedFiles.length} file(s) from TAR archive:`);
     for (const f of extractedFiles) {
+      if (!isSafePathSegment(f.name)) continue;
       if (f.name.toLowerCase().endsWith(".jpg") || f.name.toLowerCase().endsWith(".jpeg") || f.name.toLowerCase().endsWith(".png")) {
         const meta = savePhotoWithMetadata(CONFIG.SAVEDATA_DIR, refId, f.name, f.data, { gameModel });
         logInfo(
@@ -123,11 +127,12 @@ app.post("/upload", (req: express.Request, res: express.Response) => {
         `  -> Saved extracted JPEG: ${chalk.green(meta.fileName)} (${(meta.fileSizeBytes / 1024).toFixed(1)} KB) for RefID: ${chalk.cyan(refId)}`
       );
     } else {
+      const safeOriginal = isSafePathSegment(originalFileName) ? originalFileName : `upload_${Date.now()}.bin`;
       const userDir = path.join(CONFIG.SAVEDATA_DIR, refId);
       ensureDirectoryExists(userDir);
-      fs.writeFileSync(path.join(userDir, originalFileName), payloadBuffer);
+      fs.writeFileSync(path.join(userDir, safeOriginal), payloadBuffer);
       logInfo(
-        `  -> Saved raw binary file: ${originalFileName} (${payloadBuffer.length} bytes)`
+        `  -> Saved raw binary file: ${safeOriginal} (${payloadBuffer.length} bytes)`
       );
     }
   }

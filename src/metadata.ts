@@ -25,6 +25,25 @@ export function getGameTitleFromModel(model?: string): string {
   return GAME_TITLES[prefix] || "Unknown";
 }
 
+export function isSafePathSegment(segment?: string): boolean {
+  if (!segment || typeof segment !== "string") return false;
+  const trimmed = segment.trim();
+  if (!trimmed || trimmed === "." || trimmed === "..") return false;
+  if (trimmed.includes("..") || trimmed.includes("/") || trimmed.includes("\\") || trimmed.includes("\0")) return false;
+  return true;
+}
+
+function readJsonSafely<T = any>(filePath: string): T | null {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, "utf-8");
+    const clean = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+    return JSON.parse(clean) as T;
+  } catch {
+    return null;
+  }
+}
+
 export function ensureDirectoryExists(dirPath: string): void {
   if (!fs.existsSync(dirPath)) {
     fs.mkdirSync(dirPath, { recursive: true });
@@ -38,10 +57,12 @@ export function savePhotoWithMetadata(
   photoBuffer: Buffer,
   extra?: { gameModel?: string; arrangeNum?: string }
 ): PhotoMetadata {
-  const userDir = path.join(baseDir, refId);
+  const safeRefId = isSafePathSegment(refId) ? refId.trim() : "UNKNOWN";
+  const safeFileName = path.basename(fileName);
+  const userDir = path.join(baseDir, safeRefId);
   ensureDirectoryExists(userDir);
 
-  const filePath = path.join(userDir, fileName);
+  const filePath = path.join(userDir, safeFileName);
   fs.writeFileSync(filePath, photoBuffer);
 
   const hash = crypto.createHash("sha256").update(photoBuffer).digest("hex");
@@ -50,8 +71,8 @@ export function savePhotoWithMetadata(
   const gameModel = rawModel.split(":")[0].toUpperCase();
 
   const metaToSave = {
-    fileName,
-    refId,
+    fileName: safeFileName,
+    refId: safeRefId,
     gameModel,
     gameTitle: getGameTitleFromModel(gameModel),
     uploadTime: now.toISOString(),
@@ -61,12 +82,12 @@ export function savePhotoWithMetadata(
     arrangeNum: extra?.arrangeNum,
   };
 
-  const metaPath = path.join(userDir, `${fileName}.json`);
+  const metaPath = path.join(userDir, `${safeFileName}.json`);
   fs.writeFileSync(metaPath, JSON.stringify(metaToSave, null, 2), "utf-8");
 
   return {
     ...metaToSave,
-    url: `/photos/${encodeURIComponent(refId)}/${encodeURIComponent(fileName)}`,
+    url: `/photos/${encodeURIComponent(safeRefId)}/${encodeURIComponent(safeFileName)}`,
   };
 }
 
@@ -83,36 +104,35 @@ export function listAllPhotos(baseDir: string): PhotoMetadata[] {
 
     try {
       const files = fs.readdirSync(userDirPath);
-      const jpgFiles = files.filter((f) => f.toLowerCase().endsWith(".jpg"));
+      const imageFiles = files.filter((f) => {
+        const lower = f.toLowerCase();
+        return lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png");
+      });
 
-      for (const jpg of jpgFiles) {
-        const jsonPath = path.join(userDirPath, `${jpg}.json`);
-        const url = `/photos/${encodeURIComponent(refId)}/${encodeURIComponent(jpg)}`;
+      for (const img of imageFiles) {
+        const jsonPath = path.join(userDirPath, `${img}.json`);
+        const url = `/photos/${encodeURIComponent(refId)}/${encodeURIComponent(img)}`;
 
-        if (fs.existsSync(jsonPath)) {
-          try {
-            const raw = fs.readFileSync(jsonPath, "utf-8");
-            const meta = JSON.parse(raw) as PhotoMetadata;
-            meta.url = url;
+        const meta = readJsonSafely<PhotoMetadata>(jsonPath);
+        if (meta) {
+          const currentCode = (meta.gameModel || "UNKNOWN").split(":")[0].toUpperCase();
+          if (meta.gameModel !== currentCode || !meta.gameTitle) {
+            meta.gameModel = currentCode;
+            meta.gameTitle = getGameTitleFromModel(currentCode);
+            const { url: _ignoredUrl, ...metaToPersist } = meta;
+            try {
+              fs.writeFileSync(jsonPath, JSON.stringify(metaToPersist, null, 2), "utf-8");
+            } catch {}
+          }
 
-            const currentCode = (meta.gameModel || "UNKNOWN").split(":")[0].toUpperCase();
-            if (meta.gameModel !== currentCode || !meta.gameTitle) {
-              meta.gameModel = currentCode;
-              meta.gameTitle = getGameTitleFromModel(currentCode);
-              try {
-                fs.writeFileSync(jsonPath, JSON.stringify(meta, null, 2), "utf-8");
-              } catch {}
-            }
-
-            photos.push(meta);
-            continue;
-          } catch {}
+          photos.push({ ...meta, url });
+          continue;
         }
 
-        const jpgPath = path.join(userDirPath, jpg);
-        const stat = fs.statSync(jpgPath);
+        const imgPath = path.join(userDirPath, img);
+        const stat = fs.statSync(imgPath);
         photos.push({
-          fileName: jpg,
+          fileName: img,
           refId,
           gameModel: "UNKNOWN",
           gameTitle: getGameTitleFromModel("UNKNOWN"),
@@ -132,17 +152,34 @@ export function listAllPhotos(baseDir: string): PhotoMetadata[] {
 }
 
 export function deletePhoto(baseDir: string, refId: string, fileName: string): boolean {
-  const userDir = path.join(baseDir, refId);
-  const jpgPath = path.join(userDir, fileName);
-  const jsonPath = path.join(userDir, `${fileName}.json`);
+  if (!isSafePathSegment(refId) || !isSafePathSegment(fileName)) {
+    return false;
+  }
+
+  const resolvedBase = path.resolve(baseDir);
+  const userDir = path.resolve(resolvedBase, refId);
+  const imgPath = path.resolve(userDir, fileName);
+  const jsonPath = path.resolve(userDir, `${fileName}.json`);
+
+  if (!userDir.startsWith(resolvedBase + path.sep) || !imgPath.startsWith(userDir + path.sep)) {
+    return false;
+  }
 
   let deleted = false;
-  if (fs.existsSync(jpgPath)) {
-    fs.unlinkSync(jpgPath);
+  if (fs.existsSync(imgPath)) {
+    fs.unlinkSync(imgPath);
     deleted = true;
   }
   if (fs.existsSync(jsonPath)) {
     fs.unlinkSync(jsonPath);
+  }
+
+  if (deleted && fs.existsSync(userDir)) {
+    try {
+      if (fs.readdirSync(userDir).length === 0) {
+        fs.rmdirSync(userDir);
+      }
+    } catch {}
   }
 
   return deleted;

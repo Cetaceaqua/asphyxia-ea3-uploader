@@ -59,7 +59,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const closeLightbox = () => {
     if (!modal) return;
     modal.classList.remove("is-active");
-    modalImg.src = "";
+    modalImg.removeAttribute("src");
   };
 
   document.querySelectorAll(".btn-preview").forEach((btn) => {

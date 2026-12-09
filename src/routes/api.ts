@@ -1,6 +1,6 @@
 import { Router, Request, Response } from "express";
 import { CONFIG } from "../config";
-import { listAllPhotos, deletePhoto } from "../metadata";
+import { listAllPhotos, deletePhoto, isSafePathSegment } from "../metadata";
 
 export const apiRouter = Router();
 
@@ -42,6 +42,10 @@ apiRouter.get("/photos", (req: Request, res: Response) => {
 
 apiRouter.delete("/photos/:refid/:filename", (req: Request, res: Response) => {
   const { refid, filename } = req.params;
+  if (!isSafePathSegment(refid) || !isSafePathSegment(filename)) {
+    return res.status(400).json({ success: false, message: "Invalid refid or filename" });
+  }
+
   const success = deletePhoto(CONFIG.SAVEDATA_DIR, refid, filename);
 
   if (success) {
